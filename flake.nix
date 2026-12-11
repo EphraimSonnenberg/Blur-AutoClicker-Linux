@@ -11,7 +11,7 @@
       nixpkgs,
     }:
     let
-      version = "3.10.2";
+      version = "3.10.3";
 
       systems = [
         "aarch64-linux"

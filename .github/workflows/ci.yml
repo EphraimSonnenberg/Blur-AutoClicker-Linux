@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [linux]
+    branches: [linux, "update/**"]
   pull_request:
     branches: [linux]
 
