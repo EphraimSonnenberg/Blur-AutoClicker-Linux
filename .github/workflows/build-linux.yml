@@ -9,7 +9,7 @@ on:
         default: false
         type: boolean
   push:
-    branches: [linux]
+    branches: [linux, "update/**"]
     tags:
       - 'v*'
 
