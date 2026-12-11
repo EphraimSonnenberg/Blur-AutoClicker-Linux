@@ -21,6 +21,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
+use evdev::raw_stream::RawDevice;
+
 use super::win32::*;
 use super::{inject, keymap, uinput, x11};
 
@@ -149,11 +151,38 @@ fn publish(event: RawEvent) {
 }
 
 struct OpenDevice {
-    device: evdev::Device,
+    /// The raw stream on purpose: after a SYN_DROPPED, `evdev::Device` (0.12)
+    /// yields the same LED event forever if any lock light (Num, Caps, Scroll)
+    /// is on, which hangs the monitor and kills every hotkey.
+    device: RawDevice,
     held: HashSet<u16>,
     /// Created through uinput by some other program. Only these can replay
     /// input we injected (see `inject::consume_echo`).
     is_virtual: bool,
+}
+
+impl OpenDevice {
+    /// The kernel threw events away, so ask it what is held right now.
+    fn resync(&mut self, changes: &mut Vec<(u16, u16, bool)>) {
+        let Ok(state) = self.device.get_key_state() else {
+            return;
+        };
+        let down: HashMap<u16, u16> = state
+            .iter()
+            .filter_map(|key| Some((keymap::evdev_to_vk(key.code())?, key.code())))
+            .collect();
+        for vk in self.held.iter().filter(|vk| !down.contains_key(vk)) {
+            changes.push((*vk, keymap::vk_to_evdev(*vk).unwrap_or(0), false));
+        }
+        self.held.retain(|vk| down.contains_key(vk));
+        for (vk, code) in down {
+            if self.held.contains(&vk) || (self.is_virtual && inject::consume_echo(vk, true)) {
+                continue;
+            }
+            self.held.insert(vk);
+            changes.push((vk, code, true));
+        }
+    }
 }
 
 fn is_virtual_device(event_node: &std::path::Path) -> bool {
@@ -170,7 +199,7 @@ struct Evdev {
     denied: bool,
 }
 
-fn is_input_device(device: &evdev::Device) -> bool {
+fn is_input_device(device: &RawDevice) -> bool {
     if device
         .name()
         .is_some_and(|name| name.starts_with(uinput::DEVICE_NAME_PREFIX))
@@ -199,7 +228,7 @@ impl Evdev {
             if !is_event_node || self.devices.contains_key(&path) {
                 continue;
             }
-            match evdev::Device::open(&path) {
+            match RawDevice::open(&path) {
                 Ok(device) => {
                     if !is_input_device(&device) {
                         continue;
@@ -254,9 +283,18 @@ impl Evdev {
         let mut changes: Vec<(u16, u16, bool)> = Vec::new();
         let mut gone: Vec<PathBuf> = Vec::new();
         for (path, open) in self.devices.iter_mut() {
+            let mut dropped = false;
             match open.device.fetch_events() {
                 Ok(events) => {
                     for event in events {
+                        if event.kind()
+                            == evdev::InputEventKind::Synchronization(
+                                evdev::Synchronization::SYN_DROPPED,
+                            )
+                        {
+                            dropped = true;
+                            continue;
+                        }
                         let evdev::InputEventKind::Key(key) = event.kind() else {
                             continue;
                         };
@@ -286,6 +324,9 @@ impl Evdev {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(_) => gone.push(path.clone()),
+            }
+            if dropped {
+                open.resync(&mut changes);
             }
         }
 
